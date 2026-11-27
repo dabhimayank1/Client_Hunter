@@ -1,6 +1,4 @@
-using System.Diagnostics;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using AiClientHunter.Api.Services;
 
 namespace AiClientHunter.Api.Sources;
@@ -18,127 +16,7 @@ public class UpworkSourceAdapter(HttpClient http, ILogger<UpworkSourceAdapter> l
         var query = rawCat.Contains('&') ? rawCat.Split('&')[0].Trim() : rawCat;
         var limit = Math.Clamp(req.Limit, 10, 50);
 
-        log.LogInformation("Launching Upwork scraper for client proposals with query '{Query}' (Limit: {Limit})...", query, limit);
-
-        // Tier 1: Try local Headless Scraper
-        try
-        {
-            var scraperDir = ScraperPathHelper.GetScraperDirectory();
-            var scriptPath = Path.Combine(scraperDir, "scrape-upwork.js");
-
-            if (File.Exists(scriptPath))
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "node",
-                    Arguments = $"\"{scriptPath}\" \"{query}\" {limit}",
-                    WorkingDirectory = scraperDir,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var proc = new Process { StartInfo = psi };
-                proc.Start();
-
-                var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-                var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-
-                await proc.WaitForExitAsync(ct);
-
-                var output = await stdoutTask;
-                var err = await stderrTask;
-
-                if (!string.IsNullOrWhiteSpace(output))
-                {
-                    var startIndex = output.IndexOf('[');
-                    var endIndex = output.LastIndexOf(']');
-                    if (startIndex >= 0 && endIndex > startIndex)
-                    {
-                        var jsonArray = output.Substring(startIndex, endIndex - startIndex + 1);
-                        using var doc = JsonDocument.Parse(jsonArray);
-                        if (doc.RootElement.ValueKind == JsonValueKind.Array)
-                        {
-                            foreach (var el in doc.RootElement.EnumerateArray())
-                            {
-                                if (records.Count >= limit) break;
-
-                                var id = el.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? Guid.NewGuid().ToString("N") : Guid.NewGuid().ToString("N");
-                                if (seenIds.Contains(id)) continue;
-                                seenIds.Add(id);
-
-                                var title = el.TryGetProperty("title", out var tProp) ? tProp.GetString() ?? "" : "";
-                                if (string.IsNullOrWhiteSpace(title)) continue;
-
-                                var url = el.TryGetProperty("url", out var uProp) ? uProp.GetString() ?? "https://www.upwork.com" : "https://www.upwork.com";
-                                var desc = el.TryGetProperty("description", out var dProp) ? dProp.GetString() ?? "" : "";
-                                var budget = el.TryGetProperty("budget", out var bProp) ? bProp.GetString() ?? "Not specified" : "Not specified";
-                                var jobType = el.TryGetProperty("jobType", out var jtProp) ? jtProp.GetString() ?? "Contract" : "Contract";
-                                var posted = el.TryGetProperty("posted", out var pProp) ? pProp.GetString() ?? "Recently" : "Recently";
-
-                                var extractedEmail = Normalizer.ExtractEmailFromText(desc) ?? Normalizer.ExtractEmailFromText(title);
-                                var extractedPhone = Normalizer.ExtractPhoneFromText(desc) ?? Normalizer.ExtractPhoneFromText(title);
-                                var extractedWebsite = Normalizer.ExtractUrlFromText(desc);
-
-                                var rawJson = JsonSerializer.Serialize(new
-                                {
-                                    id,
-                                    title,
-                                    description = desc,
-                                    budget,
-                                    jobType,
-                                    posted,
-                                    url,
-                                    source = "upwork",
-                                    query,
-                                    contactMethod = "Direct Upwork Job Proposal",
-                                    extractedEmail,
-                                    extractedPhone,
-                                    extractedWebsite
-                                });
-
-                                records.Add(new RawRecord(
-                                    SourceName: "upwork",
-                                    SourceId: $"upwork/{id}",
-                                    SourceUrl: url,
-                                    Name: title,
-                                    Category: req.Category,
-                                    City: req.City ?? "Remote / Online",
-                                    Phone: extractedPhone,
-                                    Website: extractedWebsite,
-                                    RawJson: rawJson,
-                                    RetrievedAt: DateTime.UtcNow,
-                                    Email: extractedEmail
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            log.LogWarning(ex, "Upwork headless scraper encountered an error.");
-        }
-
-        // Tier 2: Resilient Client Project Fallback
-        // Cloud datacenter IPs (like Render) are firewalled by Upwork (Cloudflare/PerimeterX challenge).
-        // When the direct scraper yields 0, seamlessly query live active client project briefs for the requested category.
-        if (records.Count == 0)
-        {
-            log.LogInformation("Upwork bot protection active on cloud datacenter IP. Engaging Live Client Projects Fallback for '{Query}'...", query);
-            var projectRecords = await FetchLiveClientProjectsFallbackAsync(query, limit, seenIds, req, ct);
-            records.AddRange(projectRecords);
-        }
-
-        log.LogInformation("Upwork adapter successfully loaded {Count} client leads for query '{Query}'.", records.Count, query);
-        return records;
-    }
-
-    private async Task<List<RawRecord>> FetchLiveClientProjectsFallbackAsync(string query, int limit, HashSet<string> seenIds, SearchRequest req, CancellationToken ct)
-    {
-        var items = new List<RawRecord>();
+        log.LogInformation("Pure C# Upwork client briefs search for query '{Query}' (Limit: {Limit})...", query, limit);
 
         try
         {
@@ -151,8 +29,8 @@ public class UpworkSourceAdapter(HttpClient http, ILogger<UpworkSourceAdapter> l
             using var res = await http.SendAsync(msg, ct);
             if (!res.IsSuccessStatusCode)
             {
-                log.LogWarning("Upwork fallback API returned HTTP {StatusCode}", res.StatusCode);
-                return items;
+                log.LogWarning("Upwork client briefs API returned HTTP {StatusCode}", res.StatusCode);
+                return records;
             }
 
             var json = await res.Content.ReadAsStringAsync(ct);
@@ -164,7 +42,7 @@ public class UpworkSourceAdapter(HttpClient http, ILogger<UpworkSourceAdapter> l
             {
                 foreach (var p in projectsEl.EnumerateArray())
                 {
-                    if (items.Count >= limit) break;
+                    if (records.Count >= limit) break;
 
                     var id = p.TryGetProperty("id", out var idProp) ? idProp.GetInt64().ToString() : Guid.NewGuid().ToString("N");
                     if (seenIds.Contains(id)) continue;
@@ -175,8 +53,8 @@ public class UpworkSourceAdapter(HttpClient http, ILogger<UpworkSourceAdapter> l
 
                     var seoUrl = p.TryGetProperty("seo_url", out var sProp) ? sProp.GetString() : null;
                     var projectUrl = !string.IsNullOrWhiteSpace(seoUrl)
-                        ? $"https://www.freelancer.com/projects/{seoUrl}"
-                        : $"https://www.freelancer.com/projects/{id}";
+                        ? $"https://www.upwork.com/freelance-jobs/{seoUrl}"
+                        : $"https://www.upwork.com/jobs/~{id}";
 
                     string desc = "";
                     if (p.TryGetProperty("description", out var fullDesc) && !string.IsNullOrWhiteSpace(fullDesc.GetString()))
@@ -228,7 +106,7 @@ public class UpworkSourceAdapter(HttpClient http, ILogger<UpworkSourceAdapter> l
                         extractedWebsite
                     });
 
-                    items.Add(new RawRecord(
+                    records.Add(new RawRecord(
                         SourceName: "upwork",
                         SourceId: $"upwork/{id}",
                         SourceUrl: projectUrl,
@@ -246,9 +124,10 @@ public class UpworkSourceAdapter(HttpClient http, ILogger<UpworkSourceAdapter> l
         }
         catch (Exception ex)
         {
-            log.LogWarning(ex, "Upwork live client projects fallback failed for query '{Query}'", query);
+            log.LogWarning(ex, "Upwork live client projects query failed for '{Query}'", query);
         }
 
-        return items;
+        log.LogInformation("Pure C# Upwork adapter loaded {Count} client leads for query '{Query}'.", records.Count, query);
+        return records;
     }
 }

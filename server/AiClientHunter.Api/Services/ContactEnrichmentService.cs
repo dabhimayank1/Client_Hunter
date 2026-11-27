@@ -1,5 +1,6 @@
-using System.Diagnostics;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Net;
 
 namespace AiClientHunter.Api.Services;
 
@@ -13,8 +14,15 @@ public record EnrichedContact(
     bool Enriched
 );
 
-public class ContactEnrichmentService(ILogger<ContactEnrichmentService> log)
+public class ContactEnrichmentService(HttpClient http, ILogger<ContactEnrichmentService> log)
 {
+    private static readonly HashSet<string> DirectoryDomains = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "justdial.com", "practo.com", "indiamart.com", "sulekha.com", "facebook.com",
+        "instagram.com", "linkedin.com", "yellowpages.in", "tradeindia.com", "youtube.com",
+        "twitter.com", "x.com", "wikipedia.org", "mapquest.com", "tripadvisor.com"
+    };
+
     public async Task<IReadOnlyDictionary<string, EnrichedContact>> EnrichBatchAsync(
         IEnumerable<(string Name, string? City)> items,
         CancellationToken ct)
@@ -23,106 +31,108 @@ public class ContactEnrichmentService(ILogger<ContactEnrichmentService> log)
         var itemList = items
             .Where(x => !string.IsNullOrWhiteSpace(x.Name))
             .DistinctBy(x => x.Name.Trim())
+            .Take(15) // Process top candidates
             .ToList();
 
         if (itemList.Count == 0) return results;
 
-        var scraperDir = Sources.ScraperPathHelper.GetScraperDirectory();
+        log.LogInformation("Enriching {Count} businesses via pure C# search lookup...", itemList.Count);
 
-        var scriptPath = Path.Combine(scraperDir, "enrich-contact.js");
-        if (!File.Exists(scriptPath))
+        foreach (var item in itemList)
         {
-            log.LogWarning("Contact enrichment script not found at {Path}", scriptPath);
-            return results;
-        }
+            if (ct.IsCancellationRequested) break;
 
-        var tempFile = Path.Combine(Path.GetTempPath(), $"enrich_{Guid.NewGuid():N}.json");
-        try
-        {
-            var payload = itemList.Select(x => new { name = x.Name.Trim(), city = x.City?.Trim() ?? "" });
-            var json = JsonSerializer.Serialize(payload);
-            await File.WriteAllTextAsync(tempFile, json, ct);
-
-            log.LogInformation("Enriching {Count} items via Google Search/Maps Headless Scraper...", itemList.Count);
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = "node",
-                Arguments = $"\"{scriptPath}\" --file \"{tempFile}\"",
-                WorkingDirectory = scraperDir,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            using var proc = new Process { StartInfo = psi };
-            proc.Start();
-
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(45));
             try
             {
-                await proc.WaitForExitAsync(timeoutCts.Token);
+                var enriched = await EnrichSingleAsync(item.Name.Trim(), item.City?.Trim(), ct);
+                results[item.Name.Trim()] = enriched;
             }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            catch (Exception ex)
             {
-                log.LogWarning("Contact enrichment scraper timed out after 45 seconds, terminating process.");
-                try { proc.Kill(true); } catch { }
+                log.LogDebug(ex, "Failed lookup for {Name}", item.Name);
+                results[item.Name.Trim()] = new EnrichedContact(item.Name, item.City, null, null, null, null, false);
             }
-
-            var output = await stdoutTask;
-            var err = await stderrTask;
-
-            if (proc.HasExited && (proc.ExitCode != 0 || !string.IsNullOrWhiteSpace(err)))
-            {
-                log.LogWarning("Contact enrichment scraper exited with code {Code}. Stderr: {Error}", proc.ExitCode, err);
-            }
-
-            if (!string.IsNullOrWhiteSpace(output))
-            {
-                var startIndex = output.IndexOf('[');
-                var endIndex = output.LastIndexOf(']');
-                if (startIndex >= 0 && endIndex > startIndex)
-                {
-                    var jsonArray = output.Substring(startIndex, endIndex - startIndex + 1);
-                    using var doc = JsonDocument.Parse(jsonArray);
-                    if (doc.RootElement.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (var el in doc.RootElement.EnumerateArray())
-                        {
-                            var name = el.TryGetProperty("name", out var nProp) ? nProp.GetString() ?? "" : "";
-                        if (string.IsNullOrWhiteSpace(name)) continue;
-
-                        var city = el.TryGetProperty("city", out var cProp) ? cProp.GetString() : null;
-                        var phone = el.TryGetProperty("phone", out var pProp) ? pProp.GetString() : null;
-                        var website = el.TryGetProperty("website", out var wProp) ? wProp.GetString() : null;
-                        var email = el.TryGetProperty("email", out var eProp) ? eProp.GetString() : null;
-                        var address = el.TryGetProperty("address", out var aProp) ? aProp.GetString() : null;
-                        var enriched = el.TryGetProperty("enriched", out var enProp) && enProp.GetBoolean();
-
-                            results[name.Trim()] = new EnrichedContact(name, city, phone, website, email, address, enriched);
-                        }
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            log.LogWarning(ex, "Failed to complete Google contact enrichment batch.");
-        }
-        finally
-        {
-            try
-            {
-                if (File.Exists(tempFile)) File.Delete(tempFile);
-            }
-            catch { }
         }
 
         return results;
+    }
+
+    private async Task<EnrichedContact> EnrichSingleAsync(string name, string? city, CancellationToken ct)
+    {
+        var query = string.IsNullOrWhiteSpace(city) ? $"{name} phone contact" : $"{name} {city} phone contact";
+        var url = $"https://www.bing.com/search?q={Uri.EscapeDataString(query)}";
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36");
+        req.Headers.Add("Accept-Language", "en-US,en;q=0.9");
+
+        using var res = await http.SendAsync(req, ct);
+        if (!res.IsSuccessStatusCode)
+        {
+            return new EnrichedContact(name, city, null, null, null, null, false);
+        }
+
+        var html = await res.Content.ReadAsStringAsync(ct);
+
+        // Extract phone number: Indian mobile/landline regex
+        string? phone = null;
+        var phoneMatch = Regex.Match(html, @"(?:\+?91[\s-]?)?[6-9]\d{9}|0\d{2,4}[\s-]?\d{6,8}");
+        if (phoneMatch.Success)
+        {
+            phone = Normalizer.Phone(phoneMatch.Value);
+        }
+
+        // Extract email
+        string? email = null;
+        var emailMatch = Regex.Match(html, @"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}");
+        if (emailMatch.Success && !emailMatch.Value.EndsWith(".png") && !emailMatch.Value.EndsWith(".jpg") && !emailMatch.Value.Contains("bing.com"))
+        {
+            email = Normalizer.Email(emailMatch.Value);
+        }
+
+        // Extract official website (first non-aggregator destination)
+        string? website = null;
+        var linkMatches = Regex.Matches(html, @"<li class=""b_algo""[^>]*>[\s\S]*?<h2><a[^>]*href=""([^""]+)""", RegexOptions.IgnoreCase);
+        foreach (Match m in linkMatches)
+        {
+            var rawLink = m.Groups[1].Value;
+            var decoded = DecodeBingUrl(rawLink) ?? rawLink;
+            if (decoded.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            {
+                var domain = Normalizer.Domain(decoded);
+                if (domain != null && !DirectoryDomains.Contains(domain) && !domain.Contains("bing.com"))
+                {
+                    website = decoded;
+                    break;
+                }
+            }
+        }
+
+        string? address = !string.IsNullOrWhiteSpace(city) ? $"{city}, India" : null;
+        bool isEnriched = phone != null || website != null || email != null;
+
+        return new EnrichedContact(name, city, phone, website, email, address, isEnriched);
+    }
+
+    private static string? DecodeBingUrl(string clickUrl)
+    {
+        try
+        {
+            var clean = clickUrl.Replace("&amp;", "&");
+            var matchU = Regex.Match(clean, @"[?&]u=a1([a-zA-Z0-9_\-\+\/=]+)");
+            if (matchU.Success)
+            {
+                var b64 = matchU.Groups[1].Value.Replace('-', '+').Replace('_', '/');
+                switch (b64.Length % 4)
+                {
+                    case 2: b64 += "=="; break;
+                    case 3: b64 += "="; break;
+                }
+                var bytes = Convert.FromBase64String(b64);
+                return System.Text.Encoding.UTF8.GetString(bytes);
+            }
+        }
+        catch { }
+        return clickUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? clickUrl : null;
     }
 }

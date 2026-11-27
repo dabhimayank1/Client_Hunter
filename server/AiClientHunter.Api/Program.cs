@@ -149,14 +149,6 @@ builder.Services.AddHttpClient<RedditSourceAdapter>(c =>
 });
 builder.Services.AddTransient<ISourceAdapter>(sp => sp.GetRequiredService<RedditSourceAdapter>());
 
-// Register LinkedIn Source Adapter (Headless Scraper for Hiring Roles & Posts)
-builder.Services.AddTransient<LinkedInSourceAdapter>();
-builder.Services.AddTransient<ISourceAdapter>(sp => sp.GetRequiredService<LinkedInSourceAdapter>());
-
-// Register Justdial Source Adapter (Indian Local Businesses & Direct Phone Numbers)
-builder.Services.AddTransient<JustdialSourceAdapter>();
-builder.Services.AddTransient<ISourceAdapter>(sp => sp.GetRequiredService<JustdialSourceAdapter>());
-
 // Register Zauba Corp Source Adapter (Newly Registered Indian Companies & LLPs)
 builder.Services.AddHttpClient<ZaubaCorpSourceAdapter>(c =>
 {
@@ -172,7 +164,11 @@ builder.Services.AddHttpClient<WebsiteChecker>(c =>
     c.DefaultRequestHeaders.UserAgent.ParseAdd("AiClientHunter-WebCheck/0.1");
 });
 builder.Services.AddScoped<DedupeService>();
-builder.Services.AddSingleton<ContactEnrichmentService>();
+builder.Services.AddHttpClient<ContactEnrichmentService>(c =>
+{
+    c.Timeout = TimeSpan.FromSeconds(15);
+    c.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36");
+});
 
 // Register Phase 7 AI Provider (Ollama with 3-minute timeout)
 builder.Services.AddHttpClient<IAiProvider, OllamaProvider>(c =>
