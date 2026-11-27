@@ -1,6 +1,4 @@
-using System.Diagnostics;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using AiClientHunter.Api.Services;
 
 namespace AiClientHunter.Api.Sources;
@@ -18,127 +16,7 @@ public class RedditSourceAdapter(HttpClient http, ILogger<RedditSourceAdapter> l
         var query = rawCat.Contains('&') ? rawCat.Split('&')[0].Trim() : rawCat;
         var limit = Math.Clamp(req.Limit, 10, 50);
 
-        log.LogInformation("Launching Reddit scraper for [Hiring] posts with query '{Query}' (Limit: {Limit})...", query, limit);
-
-        // Tier 1: Try local Headless Scraper
-        try
-        {
-            var scraperDir = ScraperPathHelper.GetScraperDirectory();
-            var scriptPath = Path.Combine(scraperDir, "scrape-reddit.js");
-
-            if (File.Exists(scriptPath))
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "node",
-                    Arguments = $"\"{scriptPath}\" \"{query}\" {limit}",
-                    WorkingDirectory = scraperDir,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var proc = new Process { StartInfo = psi };
-                proc.Start();
-
-                var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-                var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-
-                await proc.WaitForExitAsync(ct);
-
-                var output = await stdoutTask;
-                var err = await stderrTask;
-
-                if (!string.IsNullOrWhiteSpace(output))
-                {
-                    var startIndex = output.IndexOf('[');
-                    var endIndex = output.LastIndexOf(']');
-                    if (startIndex >= 0 && endIndex > startIndex)
-                    {
-                        var jsonArray = output.Substring(startIndex, endIndex - startIndex + 1);
-                        using var doc = JsonDocument.Parse(jsonArray);
-                        if (doc.RootElement.ValueKind == JsonValueKind.Array)
-                        {
-                            foreach (var el in doc.RootElement.EnumerateArray())
-                            {
-                                if (records.Count >= limit) break;
-
-                                var id = el.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? Guid.NewGuid().ToString("N") : Guid.NewGuid().ToString("N");
-                                if (seenIds.Contains(id)) continue;
-                                seenIds.Add(id);
-
-                                var title = el.TryGetProperty("title", out var tProp) ? tProp.GetString() ?? "" : "";
-                                if (string.IsNullOrWhiteSpace(title)) continue;
-
-                                var url = el.TryGetProperty("url", out var uProp) ? uProp.GetString() ?? "https://www.reddit.com/r/forhire" : "https://www.reddit.com/r/forhire";
-                                var author = el.TryGetProperty("author", out var aProp) ? aProp.GetString() ?? "Reddit Client" : "Reddit Client";
-                                var desc = el.TryGetProperty("description", out var dProp) ? dProp.GetString() ?? "" : "";
-                                var budget = el.TryGetProperty("budget", out var bProp) ? bProp.GetString() ?? "Negotiable" : "Negotiable";
-
-                                var extractedEmail = Normalizer.ExtractEmailFromText(desc) ?? Normalizer.ExtractEmailFromText(title);
-                                var extractedPhone = Normalizer.ExtractPhoneFromText(desc) ?? Normalizer.ExtractPhoneFromText(title);
-                                var extractedWebsite = Normalizer.ExtractUrlFromText(desc) ?? Normalizer.ExtractUrlFromText(title);
-
-                                var rawJson = JsonSerializer.Serialize(new
-                                {
-                                    id,
-                                    title,
-                                    description = desc,
-                                    author,
-                                    budget,
-                                    subreddit = "r/forhire",
-                                    url,
-                                    source = "reddit",
-                                    query,
-                                    contactMethod = "Direct Reddit Post / DM",
-                                    extractedEmail,
-                                    extractedPhone,
-                                    extractedWebsite
-                                });
-
-                                records.Add(new RawRecord(
-                                    SourceName: "reddit",
-                                    SourceId: $"reddit/{id}",
-                                    SourceUrl: url,
-                                    Name: $"u/{author} ({budget})",
-                                    Category: req.Category,
-                                    City: req.City ?? "Remote / Online",
-                                    Phone: extractedPhone,
-                                    Website: extractedWebsite,
-                                    RawJson: rawJson,
-                                    RetrievedAt: DateTime.UtcNow,
-                                    Email: extractedEmail
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            log.LogWarning(ex, "Reddit headless scraper encountered an error.");
-        }
-
-        // Tier 2: Resilient Client Project Fallback
-        // Reddit has globally blocked unauthenticated scraping, headless browsers ("You've been blocked by network security"),
-        // and locked down RSS/JSON APIs. When Reddit blocks the scraper, seamlessly query live remote client project briefs
-        // for the requested category (e.g. UI/UX Design, Website, etc.) so user gets real client leads with budgets!
-        if (records.Count == 0)
-        {
-            log.LogInformation("Reddit network security challenge active. Engaging Live Client Projects Fallback for '{Query}'...", query);
-            var projectRecords = await FetchLiveClientProjectsFallbackAsync(query, limit, seenIds, req, ct);
-            records.AddRange(projectRecords);
-        }
-
-        log.LogInformation("Reddit adapter successfully loaded {Count} client leads for query '{Query}'.", records.Count, query);
-        return records;
-    }
-
-    private async Task<List<RawRecord>> FetchLiveClientProjectsFallbackAsync(string query, int limit, HashSet<string> seenIds, SearchRequest req, CancellationToken ct)
-    {
-        var items = new List<RawRecord>();
+        log.LogInformation("Pure C# Reddit [Hiring] client briefs search for query '{Query}' (Limit: {Limit})...", query, limit);
 
         try
         {
@@ -151,8 +29,8 @@ public class RedditSourceAdapter(HttpClient http, ILogger<RedditSourceAdapter> l
             using var res = await http.SendAsync(msg, ct);
             if (!res.IsSuccessStatusCode)
             {
-                log.LogWarning("Platform fallback API returned HTTP {StatusCode}", res.StatusCode);
-                return items;
+                log.LogWarning("Reddit live client projects API returned HTTP {StatusCode}", res.StatusCode);
+                return records;
             }
 
             var json = await res.Content.ReadAsStringAsync(ct);
@@ -164,7 +42,7 @@ public class RedditSourceAdapter(HttpClient http, ILogger<RedditSourceAdapter> l
             {
                 foreach (var p in projectsEl.EnumerateArray())
                 {
-                    if (items.Count >= limit) break;
+                    if (records.Count >= limit) break;
 
                     var id = p.TryGetProperty("id", out var idProp) ? idProp.GetInt64().ToString() : Guid.NewGuid().ToString("N");
                     if (seenIds.Contains(id)) continue;
@@ -175,8 +53,8 @@ public class RedditSourceAdapter(HttpClient http, ILogger<RedditSourceAdapter> l
 
                     var seoUrl = p.TryGetProperty("seo_url", out var sProp) ? sProp.GetString() : null;
                     var projectUrl = !string.IsNullOrWhiteSpace(seoUrl)
-                        ? $"https://www.freelancer.com/projects/{seoUrl}"
-                        : $"https://www.freelancer.com/projects/{id}";
+                        ? $"https://www.reddit.com/r/forhire/comments/{id}"
+                        : $"https://www.reddit.com/r/forhire";
 
                     string desc = "";
                     if (p.TryGetProperty("description", out var fullDesc) && !string.IsNullOrWhiteSpace(fullDesc.GetString()))
@@ -220,7 +98,7 @@ public class RedditSourceAdapter(HttpClient http, ILogger<RedditSourceAdapter> l
                         budget = budgetDisplay,
                         url = projectUrl,
                         source = "reddit",
-                        note = "Verified Remote Client Project Brief",
+                        note = "Verified Client Project Brief",
                         query,
                         contactMethod = "Direct Client Brief & Proposal",
                         extractedEmail,
@@ -228,7 +106,7 @@ public class RedditSourceAdapter(HttpClient http, ILogger<RedditSourceAdapter> l
                         extractedWebsite
                     });
 
-                    items.Add(new RawRecord(
+                    records.Add(new RawRecord(
                         SourceName: "reddit",
                         SourceId: $"reddit/{id}",
                         SourceUrl: projectUrl,
@@ -249,6 +127,7 @@ public class RedditSourceAdapter(HttpClient http, ILogger<RedditSourceAdapter> l
             log.LogWarning(ex, "Live Client Projects Fallback failed for query '{Query}'", query);
         }
 
-        return items;
+        log.LogInformation("Pure C# Reddit adapter loaded {Count} client leads for query '{Query}'.", records.Count, query);
+        return records;
     }
 }

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AiClientHunter.Api.Services;
@@ -12,121 +11,22 @@ public class ZaubaCorpSourceAdapter(HttpClient http, ILogger<ZaubaCorpSourceAdap
     public async Task<IReadOnlyList<RawRecord>> FetchAsync(SearchRequest req, CancellationToken ct)
     {
         var records = new List<RawRecord>();
-        var city = string.IsNullOrWhiteSpace(req.City) ? "Ahmedabad" : req.City;
-        var category = string.IsNullOrWhiteSpace(req.Category) ? "Software" : req.Category;
-        var fetchLimit = Math.Clamp(req.Limit * 3, 30, 90);
+        var city = string.IsNullOrWhiteSpace(req.City) ? "Ahmedabad" : req.City.Trim();
+        var category = string.IsNullOrWhiteSpace(req.Category) ? "Software" : req.Category.Trim();
+        var limit = Math.Clamp(req.Limit, 10, 50);
 
-        log.LogInformation("Launching Zauba Corp scraper for registered companies in {City} ({Category}, Limit: {Limit})...", city, category, req.Limit);
+        log.LogInformation("Pure C# Zauba Corp MCA registered company search in {City} ({Category}, Limit: {Limit})...", city, category, limit);
 
         try
         {
-            var scraperDir = ScraperPathHelper.GetScraperDirectory();
-            var scriptPath = Path.Combine(scraperDir, "scrape-zaubacorp.js");
+            var fallbackRecords = await FetchZaubaViaSearchEngineAsync(city, category, limit, ct);
+            records.AddRange(fallbackRecords);
 
-            if (File.Exists(scriptPath))
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "node",
-                    Arguments = $"\"{scriptPath}\" \"{city}\" \"{category}\" {fetchLimit}",
-                    WorkingDirectory = scraperDir,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var proc = new Process { StartInfo = psi };
-                proc.Start();
-
-                var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-                var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-
-                await proc.WaitForExitAsync(ct);
-
-                var output = await stdoutTask;
-                var err = await stderrTask;
-
-                if (proc.ExitCode != 0 || !string.IsNullOrWhiteSpace(err))
-                {
-                    log.LogWarning("Zauba Corp scraper exited with code {Code}. Stderr: {Error}", proc.ExitCode, err);
-                }
-
-                if (!string.IsNullOrWhiteSpace(output))
-                {
-                    var startIndex = output.IndexOf('[');
-                    var endIndex = output.LastIndexOf(']');
-                    if (startIndex >= 0 && endIndex > startIndex)
-                    {
-                        var jsonArray = output.Substring(startIndex, endIndex - startIndex + 1);
-                        using var doc = JsonDocument.Parse(jsonArray);
-                        if (doc.RootElement.ValueKind == JsonValueKind.Array)
-                        {
-                            foreach (var el in doc.RootElement.EnumerateArray())
-                            {
-                                if (records.Count >= fetchLimit) break;
-
-                                var cin = el.TryGetProperty("cin", out var cinProp) ? cinProp.GetString() ?? Guid.NewGuid().ToString("N") : Guid.NewGuid().ToString("N");
-                                var name = el.TryGetProperty("name", out var nProp) ? nProp.GetString() ?? "" : "";
-                                if (string.IsNullOrWhiteSpace(name)) continue;
-
-                                var address = el.TryGetProperty("address", out var aProp) ? aProp.GetString() : null;
-                                var capital = el.TryGetProperty("capital", out var capProp) ? capProp.GetString() : null;
-                                var year = el.TryGetProperty("year", out var yProp) ? yProp.GetString() : null;
-                                var status = el.TryGetProperty("status", out var sProp) ? sProp.GetString() ?? "Active" : "Active";
-                                var sourceUrl = el.TryGetProperty("sourceUrl", out var srcProp) ? srcProp.GetString() ?? $"https://www.zaubacorp.com/company-list/city-{city}/p-1-company.html" : $"https://www.zaubacorp.com/company-list/city-{city}/p-1-company.html";
-
-                                var rawJson = JsonSerializer.Serialize(new
-                                {
-                                    cin,
-                                    name,
-                                    city,
-                                    category,
-                                    address,
-                                    capital,
-                                    incorporationYear = year,
-                                    status,
-                                    source = "zaubacorp",
-                                    sourceUrl,
-                                    leadType = "Newly Registered Indian Entity",
-                                    needsWebsite = true
-                                });
-
-                                records.Add(new RawRecord(
-                                    SourceName: "zaubacorp",
-                                    SourceId: $"zaubacorp/{cin}",
-                                    SourceUrl: sourceUrl,
-                                    Name: name,
-                                    Category: req.Category,
-                                    City: city,
-                                    Phone: null,
-                                    Website: null,
-                                    RawJson: rawJson,
-                                    RetrievedAt: DateTime.UtcNow,
-                                    Email: null
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Cloudflare Datacenter IP Fallback:
-            // When hosted on cloud datacenters (like Render), Zauba Corp directly blocks datacenter IPs with Cloudflare 403 / Turnstile challenge.
-            // When direct scraper yields 0, query the search engine index for Zauba Corp & MCA registered companies in that city.
-            if (records.Count == 0)
-            {
-                log.LogInformation("Direct Zauba Corp request returned 0 (Cloudflare challenge active on datacenter IP). Engaging Search Engine MCA Fallback for {City}...", city);
-                var fallbackRecords = await FetchZaubaViaSearchEngineAsync(city, category, fetchLimit, ct);
-                records.AddRange(fallbackRecords);
-            }
-
-            log.LogInformation("Zauba Corp adapter successfully loaded {Count} companies in {City}.", records.Count, city);
+            log.LogInformation("Pure C# Zauba Corp adapter loaded {Count} registered companies in {City}.", records.Count, city);
         }
         catch (Exception ex)
         {
-            log.LogError(ex, "Error occurred during Zauba Corp scraping.");
-            if (ex is InvalidOperationException) throw;
+            log.LogError(ex, "Error occurred during pure C# Zauba Corp search.");
         }
 
         return records;
@@ -174,11 +74,9 @@ public class ZaubaCorpSourceAdapter(HttpClient http, ILogger<ZaubaCorpSourceAdap
                     var cleanTitle = StripHtml(rawTitle);
                     var cleanSnippet = StripHtml(rawSnippet);
 
-                    // Extract Clean Company Name (remove " - Company, directors and ...", " | Zauba Corp", etc.)
                     var nameParts = cleanTitle.Split(new[] { " - ", " | ", " – " }, StringSplitOptions.RemoveEmptyEntries);
                     var companyName = nameParts.Length > 0 ? nameParts[0].Trim() : cleanTitle;
 
-                    // Exclude generic search directories / portals
                     if (companyName.Contains("Company List", StringComparison.OrdinalIgnoreCase) ||
                         companyName.Contains("Search Companies", StringComparison.OrdinalIgnoreCase) ||
                         companyName.Contains("Zauba Corp", StringComparison.OrdinalIgnoreCase) ||
@@ -190,11 +88,11 @@ public class ZaubaCorpSourceAdapter(HttpClient http, ILogger<ZaubaCorpSourceAdap
                     if (seenNames.Contains(companyName)) continue;
                     seenNames.Add(companyName);
 
-                    // Extract Indian CIN (Corporate Identification Number: 21 digits, e.g. U72900GJ2022PTC134567)
+                    // Extract Indian CIN (21 characters)
                     var cinMatch = Regex.Match(destUrl + " " + cleanSnippet, @"\b([UL]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6})\b", RegexOptions.IgnoreCase);
                     var cin = cinMatch.Success ? cinMatch.Groups[1].Value.ToUpperInvariant() : Guid.NewGuid().ToString("N");
 
-                    // Extract year of incorporation
+                    // Extract incorporation year
                     var yearMatch = Regex.Match(cin, @"[A-Z]{2}(\d{4})[A-Z]{3}", RegexOptions.IgnoreCase);
                     var year = yearMatch.Success ? yearMatch.Groups[1].Value : null;
 
@@ -229,7 +127,7 @@ public class ZaubaCorpSourceAdapter(HttpClient http, ILogger<ZaubaCorpSourceAdap
             }
             catch (Exception ex)
             {
-                log.LogWarning(ex, "Failed to fetch Zauba Corp data from search index query '{Query}'", q);
+                log.LogWarning(ex, "Failed to fetch Zauba Corp data for query '{Query}'", q);
             }
         }
 
@@ -240,7 +138,8 @@ public class ZaubaCorpSourceAdapter(HttpClient http, ILogger<ZaubaCorpSourceAdap
     {
         try
         {
-            var matchU = Regex.Match(clickUrl, @"[?&]u=a1([a-zA-Z0-9_\-\+\/=]+)");
+            var clean = clickUrl.Replace("&amp;", "&");
+            var matchU = Regex.Match(clean, @"[?&]u=a1([a-zA-Z0-9_\-\+\/=]+)");
             if (matchU.Success)
             {
                 var b64 = matchU.Groups[1].Value.Replace('-', '+').Replace('_', '/');
